@@ -154,6 +154,7 @@ final class MissionControlReader {
     private var loggedLabels = false
     private var treeDumps = 0
     var openedAt: Date?
+    var lastSummary = ""
 
     private var lastProblemLog = Date.distantPast
 
@@ -189,9 +190,17 @@ final class MissionControlReader {
         let candidates = kids.filter { axString($0, kAXIdentifierAttribute) == "mc" }
             + extra.filter { axString($0, kAXIdentifierAttribute) != "mc" }
         guard !candidates.isEmpty else { return nil }
+        // Screens in AX coordinates (top-left origin on the primary screen).
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        let screens = NSScreen.screens.map { CGRect(x: $0.frame.minX, y: primaryH - $0.frame.maxY,
+                                                    width: $0.frame.width, height: $0.frame.height) }
         let alive = candidates.filter { el in
             var v: AnyObject?
-            return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) != .invalidUIElement
+            guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) != .invalidUIElement else { return false }
+            // After a display change the Dock can keep a leftover Mission Control laid out for a
+            // screen that's gone; ignore anything that isn't on a connected screen.
+            guard let f = axFrame(el) else { return true }
+            return screens.contains { $0.intersects(f) }
         }
         // Only dead leftovers: Mission Control is really closed.
         guard !alive.isEmpty else { dockApp = nil; return nil }
@@ -221,10 +230,13 @@ final class MissionControlReader {
             }
             for c in axChildren(e) { walk(c, displayFrame: df) }
         }
-        for c in alive {
+        for c in alive {   // one Mission Control element per display; read them all
+            let had = anyFound
             walk(c, displayFrame: nil)
-            if anyFound { mc = c; break }
+            if anyFound && !had { mc = c }
         }
+        lastSummary = "candidates " + candidates.map { "\(axString($0, kAXRoleAttribute)) id=\(axString($0, kAXIdentifierAttribute)) \(axFrame($0).map { "\($0)" } ?? "")" }.joined(separator: ", ")
+            + "; labels " + groups.map { g in g.1.map { "#\($0.number)@\(Int($0.frame.minX)),\(Int($0.frame.minY))" }.joined(separator: " ") }.joined(separator: " | ")
 
         if openedAt == nil { openedAt = Date() }
         if treeDumps < 3, Date().timeIntervalSince(openedAt!) > 1.2 {
@@ -440,10 +452,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let trusted = AXIsProcessTrusted()
         if trusted != lastTrusted { lastTrusted = trusted; logLine("Accessibility trusted: \(trusted)") }
         guard trusted, let groups = reader.read() else {
-            if mcOpen { mcOpen = false; reader.openedAt = nil; hideLabels(); scheduleTick(interval: 0.25); updateTitle() }
+            if mcOpen { mcOpen = false; reader.openedAt = nil; hideLabels(); scheduleTick(interval: 0.25); updateTitle(); logLine("MC closed") }
             return
         }
-        if !mcOpen { mcOpen = true; scheduleTick(interval: 1.0 / 30.0) } // follow animations smoothly
+        if !mcOpen {
+            mcOpen = true; scheduleTick(interval: 1.0 / 30.0) // follow animations smoothly
+            logLine("MC open: \(reader.lastSummary)")
+        }
         let all = readSpaces()
         var i = 0
         for g in groups {
