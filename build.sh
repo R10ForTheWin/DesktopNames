@@ -47,8 +47,34 @@ else
   codesign --force --sign - "$APP"
 fi
 
-mkdir -p "$HOME/Applications"
+# Launch agent: starts the app at login and restarts it if it crashes or hangs
+# (the app exits with an error when it detects a hang). Quitting from the menu
+# is a clean exit, so it stays quit until the next login.
+AGENT="$HOME/Library/LaunchAgents/local.desktopnames.plist"
+DOMAIN="gui/$(id -u)"
+launchctl bootout "$DOMAIN/local.desktopnames" 2>/dev/null || true
 pkill -x DesktopNames 2>/dev/null || true
+
+mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/DesktopNames.app"
 cp -R "$APP" "$HOME/Applications/"
 echo "Installed to ~/Applications/DesktopNames.app"
+
+mkdir -p "$HOME/Library/LaunchAgents"
+cat > "$AGENT" <<AGENTPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.desktopnames</string>
+  <key>ProgramArguments</key>
+  <array><string>$HOME/Applications/DesktopNames.app/Contents/MacOS/DesktopNames</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+AGENTPLIST
+launchctl bootstrap "$DOMAIN" "$AGENT"
+echo "Started via launch agent (auto-restarts on crash or hang)"

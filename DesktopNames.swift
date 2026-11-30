@@ -149,6 +149,8 @@ struct MCLabel {
 
 final class MissionControlReader {
     private var dockApp: AXUIElement?
+    /// Drops the Dock connection so the next read starts fresh.
+    func reset() { dockApp = nil; openedAt = nil }
     private var dumpedOnce = false
     private var loggedKids = false
     private var loggedLabels = false
@@ -371,6 +373,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var mcOpen = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Only one copy: the login item and the launch agent can both start the app.
+        let me = NSRunningApplication.current
+        if NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .contains(where: { $0 != me }) {
+            exit(0) // clean exit, so launchd doesn't restart this duplicate
+        }
+        startHangWatchdog()
+
         statusItem.autosaveName = "DesktopNamesStatusItem"
         statusItem.behavior = []
         let menu = NSMenu(); menu.delegate = self
@@ -389,7 +399,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func scheduleTick(interval: TimeInterval) {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common) // keep ticking while a menu or dialog is open
+        timer = t
         timer?.tolerance = interval * 0.2
     }
 
@@ -448,16 +460,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var lastTrusted: Bool?
 
+    /// Last time the main thread ran a tick, on a clock that pauses during sleep.
+    static var heartbeat = DispatchTime.now()
+    var mcOpenedAt: Date?
+    var slowMode = false
+
+    /// If the main thread stops ticking (e.g. stuck in a call to the Dock), quit with an
+    /// error so the launch agent restarts the app.
+    func startHangWatchdog() {
+        Thread.detachNewThread {
+            while true {
+                Thread.sleep(forTimeInterval: 10)
+                let stalled = Double(DispatchTime.now().uptimeNanoseconds - AppDelegate.heartbeat.uptimeNanoseconds) / 1e9
+                if stalled > 45 {
+                    logLine("Main thread stalled for \(Int(stalled))s; exiting so launchd restarts the app")
+                    exit(2)
+                }
+            }
+        }
+    }
+
     func tick() {
+        AppDelegate.heartbeat = DispatchTime.now()
         let trusted = AXIsProcessTrusted()
         if trusted != lastTrusted { lastTrusted = trusted; logLine("Accessibility trusted: \(trusted)") }
         guard trusted, let groups = reader.read() else {
-            if mcOpen { mcOpen = false; reader.openedAt = nil; hideLabels(); scheduleTick(interval: 0.25); updateTitle(); logLine("MC closed") }
+            if mcOpen {
+                mcOpen = false; mcOpenedAt = nil; slowMode = false; reader.openedAt = nil
+                hideLabels(); scheduleTick(interval: 0.25); updateTitle(); logLine("MC closed")
+            }
             return
         }
         if !mcOpen {
-            mcOpen = true; scheduleTick(interval: 1.0 / 30.0) // follow animations smoothly
+            mcOpen = true; mcOpenedAt = Date(); scheduleTick(interval: 1.0 / 30.0) // follow animations smoothly
             logLine("MC open: \(reader.lastSummary)")
+        } else if !slowMode, let t = mcOpenedAt, Date().timeIntervalSince(t) > 120 {
+            // Nobody leaves Mission Control open this long; most likely the Dock is holding a
+            // leftover element. Reconnect, and poll slowly so a stuck state can't burn CPU.
+            slowMode = true
+            logLine("Mission Control 'open' for 2+ min; reconnecting and slowing down. \(reader.lastSummary)")
+            reader.reset(); hideLabels(); scheduleTick(interval: 0.5)
+            return
         }
         let all = readSpaces()
         var i = 0
