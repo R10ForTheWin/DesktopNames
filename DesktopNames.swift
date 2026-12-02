@@ -288,6 +288,7 @@ final class LabelWindow: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
+        isReleasedWhenClosed = false // Swift owns these; closing must not free them
         ignoresMouseEvents = true
         level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
@@ -389,6 +390,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        // Display changes and sleep can leave the label windows in a state where the window
+        // server never draws them again; build fresh ones after either.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(rebuildLabelWindows), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(rebuildLabelWindows), name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         if !AXIsProcessTrustedWithOptions(opts) {
@@ -486,7 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if trusted != lastTrusted { lastTrusted = trusted; logLine("Accessibility trusted: \(trusted)") }
         guard trusted, let groups = reader.read() else {
             if mcOpen {
-                mcOpen = false; mcOpenedAt = nil; slowMode = false; reader.openedAt = nil
+                mcOpen = false; mcOpenedAt = nil; slowMode = false; reader.openedAt = nil; drawCheckDone = false
                 hideLabels(); scheduleTick(interval: 0.25); updateTitle(); logLine("MC closed")
             }
             return
@@ -518,9 +525,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         for w in labelWindows[i...] { w.orderOut(nil) }
+        if i > 0 { checkLabelsDrawn(count: i) }
     }
 
     func hideLabels() { labelWindows.forEach { $0.orderOut(nil) } }
+
+    /// Drops all label windows; new ones are created the next time labels are shown.
+    @objc func rebuildLabelWindows() {
+        labelWindows.forEach { $0.orderOut(nil); $0.close() }
+        labelWindows = []
+    }
+
+    var drawCheckDone = false
+    var rebuiltThisSession = false
+
+    /// Once per Mission Control opening, confirm the window server is really drawing the labels.
+    /// Sometimes (after sleep or display changes) the windows are ordered front but never appear.
+    /// First fix: rebuild the windows. If that doesn't work either, exit with an error so the
+    /// launch agent restarts the app, which has always cleared it.
+    func checkLabelsDrawn(count: Int) {
+        guard !drawCheckDone, let t = mcOpenedAt, Date().timeIntervalSince(t) > 0.8 else { return }
+        drawCheckDone = true
+        let mine = Set(labelWindows.prefix(count).map { CGWindowID($0.windowNumber) })
+        let onscreen = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+        if !mine.isDisjoint(with: onscreen) { rebuiltThisSession = false; return }
+        if !rebuiltThisSession {
+            rebuiltThisSession = true
+            logLine("Labels placed but not drawn; rebuilding label windows")
+            rebuildLabelWindows()
+            drawCheckDone = false; mcOpenedAt = Date() // check the new windows too
+            return
+        }
+        let key = "lastSelfRestart"
+        let last = UserDefaults.standard.double(forKey: key)
+        let now = Date().timeIntervalSince1970
+        if now - last > 600 {
+            logLine("Labels still not drawn after rebuilding; exiting so launchd restarts the app")
+            UserDefaults.standard.set(now, forKey: key); UserDefaults.standard.synchronize()
+            exit(3)
+        }
+        logLine("Labels still not drawn after rebuilding (already restarted in the last 10 min)")
+    }
 
     // MARK: Menu
 
