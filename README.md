@@ -11,7 +11,7 @@ macOS has never let you rename Spaces. Mission Control always shows *Desktop 1 �
 ## Features
 
 - **Names in Mission Control.** Your names are drawn right over the "Desktop N" labels in the Spaces bar and follow it as it animates. The current desktop is highlighted.
-- **Wallpaper label backgrounds (optional).** Give each desktop's label its own image, like that desktop's wallpaper, via *Set Label Image for Current Desktop…*. The current desktop gets a white outline.
+- **Wallpaper label backgrounds (optional).** Give each desktop's label its own image, like that desktop's wallpaper, via *Set Label Image for Current Desktop…*. The current desktop gets a thick white outline.
 - **A default for new desktops.** Any desktop you haven't named can get a default name and image, so every desktop you add with **+** becomes another "Work" area: `defaults write local.desktopnames defaultName Work`.
 - **Menu bar label.** Shows the name of the desktop you're on (shortened so it doesn't get pushed behind the notch). Hover for the full name.
 - **Rename from anywhere.** Click the menu bar item, or open the app from Spotlight to pop the menu up at your cursor (handy when the menu bar is crowded).
@@ -35,7 +35,7 @@ Full-size versions (3456×2234) are in [`wallpapers/`](wallpapers), plus an unnu
 3. Draws borderless, click-through panels at the shielding window level over those labels.
 4. Keeps itself healthy: it reconnects to the Dock when its connection goes stale, confirms the labels are really drawn, and a watchdog exits on a hang so the launch agent restarts it.
 
-macOS 26 (Tahoe) reports the collapsed Spaces bar labels above the top of the screen (y < 0) while drawing them ~37 pt down; DesktopNames corrects for that.
+macOS 26 (Tahoe) reports the collapsed Spaces bar labels above the top of the screen (y < 0) while drawing them 8 pt below the top of the screen (plus the notch height on a MacBook); DesktopNames corrects for that.
 
 ## Install
 

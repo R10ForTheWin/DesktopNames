@@ -212,8 +212,10 @@ final class MissionControlReader {
         var anyFound = false
         func walk(_ e: AXUIElement, displayFrame: CGRect?) {
             var df = displayFrame
-            if axString(e, kAXIdentifierAttribute) == "mc.display" { df = axFrame(e) }
-            if axString(e, kAXIdentifierAttribute) == "mc.spaces.list" {
+            let id = axString(e, kAXIdentifierAttribute)
+            if id == "mc.windows" { return } // window thumbnails: large and irrelevant, skip
+            if id == "mc.display" { df = axFrame(e) }
+            if id == "mc.spaces.list" {
                 var labels: [MCLabel] = []
                 for b in axChildren(e) {
                     let text = [axString(b, kAXTitleAttribute), axString(b, kAXDescriptionAttribute)]
@@ -221,10 +223,10 @@ final class MissionControlReader {
                     guard let num = desktopNumber(text), let f = axFrame(b) else { continue }
                     let sel = (ax(b, kAXSelectedAttribute) as? Bool) ?? false
                     var fr = f
-                    // macOS 26 reports the collapsed bar's labels above the screen (y < 0)
-                    // while drawing them ~37pt down; pull them back onto the visible bar.
+                    // macOS 26 reports the collapsed bar's labels above the screen (y < 0) while
+                    // drawing them 8pt below the top, plus the notch height on a MacBook screen.
                     let top = df?.minY ?? 0
-                    if fr.minY < top { fr.origin.y = top + 37 }
+                    if fr.minY < top { fr.origin.y = top + 8 + notchHeight(forAXRect: df ?? fr) }
                     labels.append(MCLabel(number: num, frame: fr, selected: sel))
                 }
                 if !labels.isEmpty { anyFound = true; groups.append((df, labels)) }
@@ -265,6 +267,14 @@ final class MissionControlReader {
             logLine("Found labels: " + groups.map { g in g.1.map { "#\($0.number)@\($0.frame)\($0.selected ? "*" : "")" }.joined(separator: " ") }.joined(separator: " | "))
         }
         return groups
+    }
+
+    /// Height of the camera notch on the screen holding this AX rect (0 on screens without one).
+    private func notchHeight(forAXRect r: CGRect) -> CGFloat {
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        let p = NSPoint(x: r.midX, y: primaryH - r.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(p) }) ?? NSScreen.main
+        return screen?.safeAreaInsets.top ?? 0
     }
 
     private func desktopNumber(_ text: String) -> Int? {
@@ -336,8 +346,14 @@ final class LabelWindow: NSPanel {
         field.font = .systemFont(ofSize: fontSize, weight: selected ? .semibold : .medium)
         field.stringValue = text
         let textW = field.intrinsicContentSize.width + 24
-        let w = max(axFrame.width, textW)
-        let h = max(axFrame.height, fontSize + 10)
+        // With an image, the label covers Mission Control's own thumbnail; grow it a little so
+        // the thumbnail's light rim doesn't peek out around the edges.
+        // The current desktop gets a thick white ring drawn just inside its edge, so it keeps
+        // the same size and shape as the other labels.
+        let ring: CGFloat = (image != nil && selected) ? 3.5 : 0
+        let pad: CGFloat = image == nil ? 0 : 2
+        let w = max(axFrame.width + pad * 2, textW)
+        let h = max(axFrame.height + pad * 2, fontSize + 10)
         let x = axFrame.midX - w / 2
         let y = primaryH - axFrame.midY - h / 2
         setFrame(NSRect(x: x, y: y, width: w, height: h), display: false)
@@ -348,7 +364,7 @@ final class LabelWindow: NSPanel {
             imageLayer.contents = image
             imageLayer.isHidden = false; dimLayer.isHidden = false
             bg.layer?.backgroundColor = NSColor.clear.cgColor
-            bg.layer?.borderWidth = selected ? 2 : 0
+            bg.layer?.borderWidth = ring
             bg.layer?.borderColor = NSColor.white.cgColor
         } else {
             imageLayer.isHidden = true; dimLayer.isHidden = true
@@ -494,12 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard trusted, let groups = reader.read() else {
             if mcOpen {
                 mcOpen = false; mcOpenedAt = nil; slowMode = false; reader.openedAt = nil; drawCheckDone = false
-                hideLabels(); scheduleTick(interval: 0.25); updateTitle(); logLine("MC closed")
+                hideLabels(); lastFrames = [:]; scheduleTick(interval: 0.25); updateTitle(); logLine("MC closed")
             }
             return
         }
         if !mcOpen {
-            mcOpen = true; mcOpenedAt = Date(); scheduleTick(interval: 1.0 / 30.0) // follow animations smoothly
+            mcOpen = true; mcOpenedAt = Date(); scheduleTick(interval: 1.0 / 60.0) // follow animations smoothly
             logLine("MC open: \(reader.lastSummary)")
         } else if !slowMode, let t = mcOpenedAt, Date().timeIntervalSince(t) > 120 {
             // Nobody leaves Mission Control open this long; most likely the Dock is holding a
@@ -511,6 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let all = readSpaces()
         var i = 0
+        var frames: [Int: CGRect] = [:]
         for g in groups {
             let spaces = spacesFor(axRect: g.displayFrame ?? g.labels.first?.frame, all: all)
             for label in g.labels {
@@ -519,11 +536,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let name = Names.display(key), image = LabelImages.display(key)
                 guard name != nil || image != nil else { continue }
                 if i >= labelWindows.count { labelWindows.append(LabelWindow()) }
+                // macOS 26 never marks a Spaces bar button as selected, so use the Spaces list.
+                let current = label.selected || spaces[label.number - 1].isCurrent
+                // While the bar animates, our reading is a frame behind. Cover both where the
+                // label is now and where it's heading (one more step at the same speed), so the
+                // Mission Control thumbnail underneath doesn't peek out.
+                var f = label.frame
+                frames[label.number] = f
+                if let prev = lastFrames[label.number], prev != f {
+                    let ahead = CGRect(x: 2 * f.minX - prev.minX, y: 2 * f.minY - prev.minY,
+                                       width: max(0, 2 * f.width - prev.width), height: max(0, 2 * f.height - prev.height))
+                    f = f.union(ahead)
+                }
                 labelWindows[i].show(text: name ?? "Desktop \(label.number)", image: image,
-                                     axFrame: label.frame, selected: label.selected)
+                                     axFrame: f, selected: current)
                 i += 1
             }
         }
+        lastFrames = frames
         for w in labelWindows[i...] { w.orderOut(nil) }
         if i > 0 { checkLabelsDrawn(count: i) }
     }
@@ -537,6 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var drawCheckDone = false
+    var lastFrames: [Int: CGRect] = [:]
     var rebuiltThisSession = false
 
     /// Once per Mission Control opening, confirm the window server is really drawing the labels.
