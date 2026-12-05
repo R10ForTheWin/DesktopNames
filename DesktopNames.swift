@@ -352,7 +352,10 @@ final class LabelWindow: NSPanel {
         // the same size and shape as the other labels.
         let ring: CGFloat = (image != nil && selected) ? 3.5 : 0
         let pad: CGFloat = image == nil ? 0 : 2
-        let w = max(axFrame.width + pad * 2, textW)
+        // macOS puts a highlight behind the current desktop's name that is ~8pt wider on each
+        // side; widen that label to cover it.
+        let padX = pad + (image != nil && selected ? 8 : 0)
+        let w = max(axFrame.width + padX * 2, textW)
         let h = max(axFrame.height + pad * 2, fontSize + 10)
         let x = axFrame.midX - w / 2
         let y = primaryH - axFrame.midY - h / 2
